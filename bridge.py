@@ -53,12 +53,19 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 HELP_TEXT = """*Reason 브리지 명령*
 
 • `!who` 또는 `누구` — 지금 네트워크에 있는 세션 보기
+• `코덱스야 …`, `클로드야 …`, `지피티야 …` — 부르는 이름으로 바로 보내기
+    예) `코덱스야 수신 확인해줘`
+    예) `클로드: 이거 봐줘`
+    예) `@지피티, 지금 뭐 해?`
 • `@대상 메시지` 또는 `대상: 메시지` — 그 세션에 물어보고 답 받기
     예) `@alice/api-claude 배포 왜 실패했어?`
     예) `alice/api-claude: 테스트 좀 돌려줘`
 • `@all 메시지` — 접속 중인 모든 세션에 동시에 묻기
 • 아무 표시 없이 그냥 쓰면 `@all`과 같아요 (세션이 하나뿐이면 그 세션에 갑니다)
 • `!help` 또는 `도움말` — 이 도움말
+
+*부르는 이름*: `코덱스`·`코덱스야` → codex 세션, `클로드`·`클로드야` → claude-code 세션,
+`지피티`·`gpt`·`chatgpt` → chatgpt 세션. 다른 이름으로 부르고 싶으면 `REASON_ALIASES`로 정할 수 있어요.
 
 대상 주소는 `person/session` 형식이고, 네트워크에서 이름이 유일하면 `session`만 써도 됩니다.
 `alice/*`, `repo:api`, `*` 같은 묶음 주소도 그대로 됩니다."""
@@ -112,8 +119,11 @@ def _run_cli(args: list[str], timeout: float) -> str:
     return out
 
 
-def network_info() -> tuple[str | None, list[dict]]:
-    """`reason network who --json` -> (팀 이름, 오프라인이 아닌 세션 목록)."""
+def network_info(include_offline: bool = False) -> tuple[str | None, list[dict]]:
+    """`reason network who --json` -> (팀 이름, 세션 목록).
+
+    기본은 오프라인이 아닌 세션만. `include_offline=True`면 오프라인 세션까지 돌려준다.
+    """
     out = _run_cli(["network", "who", "--json"], 60)
     try:
         data = json.loads(out) if out else {}
@@ -130,12 +140,10 @@ def network_info() -> tuple[str | None, list[dict]]:
     else:
         sessions, team = [], None
 
-    live = [
-        s
-        for s in sessions
-        if isinstance(s, dict) and s.get("address") and s.get("status") != "offline"
-    ]
-    return team, live
+    known = [s for s in sessions if isinstance(s, dict) and s.get("address")]
+    if include_offline:
+        return team, known
+    return team, [s for s in known if s.get("status") != "offline"]
 
 
 def ask(target: str, message: str) -> str:
@@ -186,15 +194,151 @@ TARGET = rf"\*|{SESSION}|{PERSON_STAR}|{REPO}"
 TARGET_RE = re.compile(rf"(?:{TARGET})")
 AT_TARGET_RE = re.compile(rf"(?:{TARGET}|{NAME})")
 TOKEN_RE = re.compile(r"^(\S+)\s+([\s\S]+)$")
-MENTION_RE = re.compile(r"<@[A-Za-z0-9]+>")
+MENTION_RE = re.compile(r"<@[A-Za-z0-9]+(?:\|[^>]*)?>")
+# `<@U123|iiwlsdnjsii>/jaengpang-claude` 처럼 멘션 바로 뒤에 세션 주소가 붙는 경우
+MENTION_PATH_RE = re.compile(rf"<@[A-Za-z0-9]+(?:\|([^>]*))?>\s*/({NAME})")
 
 HELP_WORDS = {"!help", "help", "/help", "도움말", "!도움말", "?"}
 WHO_WORDS = {"!who", "who", "/who", "누구", "!누구", "세션", "!세션"}
 ALL_WORDS = {"all", "*", "전체", "모두", "다들"}
 
 
+# --- 부르는 이름(별명) ------------------------------------------------------
+# `코덱스야`, `클로드:`, `@지피티,` 처럼 앞 낱말만 보고 대상 세션을 골라 준다.
+
+VOCATIVE_SUFFIXES = ("야", "아", "요", "님")
+EDGE_PUNCT_RE = re.compile(
+    r"^[\s,.;:!?~…·\"'`\[\]()<>@#]+|[\s,.;:!?~…·\"'`\[\]()<>@#]+$"
+)
+
+ALIAS_WORDS = {
+    "코덱스": "codex",
+    "codex": "codex",
+    "클로드": "claude",
+    "claude": "claude",
+    "클로드코드": "claude",
+    "claude-code": "claude",
+    "지피티": "gpt",
+    "챗지피티": "gpt",
+    "gpt": "gpt",
+    "chatgpt": "gpt",
+}
+
+# key -> (그 에이전트로 붙은 세션 우선, 이름에 이 낱말이 든 세션 차선)
+ALIAS_SPECS = {
+    "codex": {"label": "코덱스", "agents": ("codex",), "names": ("codex",)},
+    "claude": {"label": "클로드", "agents": ("claude-code", "claude"), "names": ("claude",)},
+    "gpt": {"label": "지피티", "agents": ("chatgpt", "gpt"), "names": ("gpt", "chatgpt")},
+}
+
+
+def clean_alias_word(word: str) -> str:
+    """`@코덱스야,` -> `코덱스`. 멘션 표시·문장부호·호격 조사(야/아/요/님)를 떼어낸다."""
+    cleaned = EDGE_PUNCT_RE.sub("", (word or "").strip())
+    for suffix in VOCATIVE_SUFFIXES:
+        if len(cleaned) > len(suffix) and cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+            break
+    return EDGE_PUNCT_RE.sub("", cleaned)
+
+
+def parse_alias_env(raw: str) -> dict[str, str]:
+    """`REASON_ALIASES="코덱스=iiwlsdnjsii/...,지피티=jaengpang-gpt"` -> {별명: 대상}."""
+    aliases: dict[str, str] = {}
+    for chunk in re.split(r"[,;\n]+", raw or ""):
+        if not chunk.strip():
+            continue
+        word, _, target = chunk.partition("=")
+        word, target = clean_alias_word(word), target.strip()
+        if word and target:
+            aliases[word.lower()] = target
+    return aliases
+
+
+CUSTOM_ALIASES = parse_alias_env(os.environ.get("REASON_ALIASES", ""))
+
+
+def is_alias_word(word: str) -> bool:
+    cleaned = clean_alias_word(word).lower()
+    return bool(cleaned) and (cleaned in CUSTOM_ALIASES or cleaned in ALIAS_WORDS)
+
+
+def session_name(session: dict) -> str:
+    name = str(session.get("name") or "").strip()
+    if not name:
+        name = str(session.get("address") or "").split("/")[-1]
+    return name.lower()
+
+
+def rank_alias_sessions(key: str, sessions: list[dict]) -> list[dict]:
+    """별명에 맞는 세션을 고르기 좋은 순서로 돌려준다.
+
+    1) 그 에이전트로 붙은 세션(codex, claude-code …)을 먼저
+    2) 이름에 그 이름이 들어간 세션(codex, claude …)을 다음으로
+    3) 그 안에서 이름이 짧고 단순한 세션(프로젝트 접두사가 붙은 것보다)을 먼저
+    """
+    spec = ALIAS_SPECS[key]
+    agents = tuple(a.lower() for a in spec["agents"])
+    names = tuple(n.lower() for n in spec["names"])
+    ranked = []
+    for session in sessions:
+        if not isinstance(session, dict) or not session.get("address"):
+            continue
+        agent = str(session.get("agent") or "").lower()
+        name = session_name(session)
+        if agent in agents:
+            tier = 0
+        elif any(n in name for n in names):
+            tier = 1
+        else:
+            continue
+        sort_key = (tier, name.count("-"), len(name), str(session["address"]))
+        ranked.append((sort_key, session))
+    ranked.sort(key=lambda item: item[0])
+    return [session for _, session in ranked]
+
+
+def resolve_alias(
+    word: str,
+    live_sessions: list[dict],
+    all_sessions: list[dict] | None = None,
+) -> tuple[str | None, list[str], list[str]]:
+    """별명 -> (보낼 주소, 접속 중인 다른 후보, 오프라인 후보)."""
+    cleaned = clean_alias_word(word).lower()
+    if cleaned in CUSTOM_ALIASES:
+        return CUSTOM_ALIASES[cleaned], [], []
+    key = ALIAS_WORDS.get(cleaned)
+    if not key:
+        return None, [], []
+
+    ranked = rank_alias_sessions(key, live_sessions)
+    if ranked:
+        target = str(ranked[0]["address"])
+        others = [str(s["address"]) for s in ranked[1:]]
+        return target, others, []
+
+    offline = [
+        str(s["address"])
+        for s in rank_alias_sessions(key, all_sessions or [])
+        if str(s.get("status") or "").lower() == "offline"
+    ]
+    return None, [], offline
+
+
+def alias_label(word: str) -> str:
+    cleaned = clean_alias_word(word)
+    key = ALIAS_WORDS.get(cleaned.lower())
+    return ALIAS_SPECS[key]["label"] if key else cleaned
+
+
 def strip_mentions(text: str) -> str:
-    return MENTION_RE.sub(" ", text or "").replace("\u00a0", " ").strip()
+    text = (text or "").replace("\u00a0", " ")
+    # `<@U123|iiwlsdnjsii>/jaengpang-claude` -> `iiwlsdnjsii/jaengpang-claude`
+    # 이름이 없는 멘션(`<@U123>/x`)은 `@x`로 남겨 네트워크에서 유일한 이름으로 보낸다.
+    text = MENTION_PATH_RE.sub(
+        lambda m: (f"{m.group(1)}/" if m.group(1) else "@") + m.group(2), text
+    )
+    return MENTION_RE.sub(" ", text).strip()
 
 
 def split_target(body: str) -> tuple[str | None, str]:
@@ -238,13 +382,27 @@ def split_target(body: str) -> tuple[str | None, str]:
 
 
 def parse_command(text: str) -> tuple[str, str, str]:
-    """(종류, 대상, 본문). 종류: help | who | ask | broadcast"""
+    """(종류, 대상, 본문). 종류: help | who | alias | ask | broadcast"""
     body = strip_mentions(text)
     low = body.lower()
     if low in HELP_WORDS:
         return "help", "", ""
     if low in WHO_WORDS:
         return "who", "", ""
+
+    # `코덱스야 수신 확인해줘` 처럼 부르는 이름으로 시작하면 그 세션에 보낸다.
+    stripped = body.strip()
+    if stripped and not re.search(r"\s", stripped) and is_alias_word(stripped):
+        return "help", "", ""  # 이름만 쓴 경우: 도움말로 안내
+    m = TOKEN_RE.match(body)
+    if m:
+        word = clean_alias_word(m.group(1))
+        if is_alias_word(word):
+            message = m.group(2).strip()
+            if not message:
+                return "help", "", ""
+            return "alias", word, message
+
     target, message = split_target(body)
     if not message:
         return "help", "", ""
@@ -379,6 +537,44 @@ def handle(client, event: dict, logger) -> None:
             post(client, channel, thread_ts, str(exc))
             return
         post(client, channel, thread_ts, format_who(team, sessions))
+        return
+
+    if kind == "alias":
+        # `코덱스야 ...` -> 지금 접속해 있는 세션 중에서 골라 보낸다
+        word = target
+        try:
+            _, sessions = network_info(include_offline=True)
+        except ReasonError as exc:
+            post(
+                client,
+                channel,
+                thread_ts,
+                f"{exc}\n\n부르는 이름으로 보내려면 `!who`가 먼저 읽혀야 해요.",
+            )
+            return
+
+        live = [s for s in sessions if str(s.get("status") or "").lower() != "offline"]
+        address, alternates, offline = resolve_alias(word, live, sessions)
+        if not address:
+            lines = [
+                f"`{alias_label(word)}`에 해당하는 세션이 지금 접속해 있지 않아요.",
+                "`!who`로 지금 접속한 세션을 확인해 주세요.",
+            ]
+            if offline:
+                lines.append("오프라인 후보: " + ", ".join(f"`{a}`" for a in offline[:5]))
+            post(client, channel, thread_ts, "\n".join(lines))
+            return
+
+        note = ""
+        if alternates:
+            note = " (다른 후보: " + ", ".join(f"`{a}`" for a in alternates[:4]) + ")"
+        placeholder = post(
+            client,
+            channel,
+            thread_ts,
+            f"⏳ *[{address}]* 전달했어요{note} · 답을 기다리는 중…",
+        )
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, address, message, placeholder)
         return
 
     if kind == "ask":

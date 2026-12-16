@@ -12,11 +12,29 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 | Slack에서 이렇게 쓰면 | 이렇게 동작합니다 |
 | --- | --- |
 | `!who` 또는 `누구` | 지금 네트워크에 있는 세션·에이전트·상태 목록 |
+| `코덱스야 수신 확인해줘` | 부르는 이름으로 바로 전달 (아래 “부르는 이름” 참고) |
+| `클로드: 이거 봐줘` | 위와 같음 (`이름: 메시지` 형식) |
 | `@alice/api-claude 배포 왜 실패했어?` | 그 세션에 묻고 답을 그대로 올림 |
 | `alice/api-claude: 테스트 좀 돌려줘` | 위와 같음 (`대상: 메시지` 형식) |
 | `@all 지금 뭐 하고 있어?` | 접속 중인 모든 세션에 동시에 묻고, 세션별 답을 따로 올림 |
 | 표시 없이 그냥 메시지 | `@all`과 같습니다 (세션이 하나면 그 세션에) |
 | `!help` 또는 `도움말` | 명령 도움말 |
+
+### 부르는 이름으로 보내기
+
+긴 주소(`iiwlsdnjsii/reason-network-pc-...-codex`) 대신 앞에 이름만 붙이면 됩니다.
+조사 `야`·`아`·`요`와 `:`, `,`, `@`는 붙여도 붙이지 않아도 됩니다.
+
+| 이렇게 쓰면 | 이 세션으로 갑니다 |
+| --- | --- |
+| `코덱스`, `코덱스야`, `codex` | `agent`가 `codex`인 세션 (예: `iiwlsdnjsii/reason-network-pc-...-codex`) |
+| `클로드`, `클로드야`, `claude` | `agent`가 `claude-code`인 세션 (예: `iiwlsdnjsii/jaengpang-claude`) — 없으면 이름에 `claude`가 든 세션 |
+| `지피티`, `지피티야`, `gpt`, `chatgpt` | `agent`가 `chatgpt`/`gpt`인 세션 (예: `iiwlsdnjsii/jaengpang-gpt`, `iiwlsdnjsii/chatgpt`) |
+
+- 같은 이름의 세션이 여러 개 접속해 있으면 코딩 에이전트(`claude-code` 등)를 먼저 고르고,
+  고른 주소와 다른 후보를 `⏳ *[주소]* 전달했어요 (다른 후보: …)` 줄에 같이 알려 줍니다.
+- 그 이름의 세션이 하나도 접속해 있지 않으면 `!who`를 보라는 한국어 안내와 오프라인 후보를 올립니다.
+- 다른 이름으로 부르고 싶으면 `.env`에 `REASON_ALIASES`를 넣으세요. (`지피티=iiwlsdnjsii/jaengpang-gpt`)
 
 - 답장은 원래 메시지의 스레드에 `[대상]` 표시와 함께 달립니다.
 - `alice/*`, `repo:api`, `*` 같은 Reason Network 묶음 주소도 그대로 쓸 수 있습니다.
@@ -71,6 +89,7 @@ python3 bridge.py
 | `BRIDGE_MAX_WORKERS` | `4` | 동시에 돌리는 요청 수 |
 | `SLACK_REPLY_IN_THREAD` | `1` | `0`이면 스레드 대신 채널에 바로 올림 |
 | `REASON_BIN` | `reason` | CLI 경로가 PATH에 없을 때 직접 지정 |
+| `REASON_ALIASES` | 비움 | 부르는 이름을 직접 지정. 예: `코덱스=iiwlsdnjsii/...,지피티=iiwlsdnjsii/jaengpang-gpt` (쉼표로 여러 개, `=` 없으면 무시) |
 
 ## 계속 켜 두기
 
