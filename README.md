@@ -12,7 +12,8 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 | Slack에서 이렇게 쓰면 | 이렇게 동작합니다 |
 | --- | --- |
 | `!who` 또는 `누구` | 지금 네트워크에 있는 세션·에이전트·상태 목록 |
-| `코덱스야 수신 확인해줘` | 부르는 이름으로 바로 전달 (아래 “부르는 이름” 참고) |
+| `3번 수신 확인해줘` | 부르는 이름(번호)으로 바로 전달 (아래 “부르는 이름” 참고) |
+| `코드야 수신확인되니?` | 위와 같음 (`이름`/`이름야` 형식) |
 | `클로드: 이거 봐줘` | 위와 같음 (`이름: 메시지` 형식) |
 | `@alice/api-claude 배포 왜 실패했어?` | 그 세션에 묻고 답을 그대로 올림 |
 | `alice/api-claude: 테스트 좀 돌려줘` | 위와 같음 (`대상: 메시지` 형식) |
@@ -22,19 +23,27 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 
 ### 부르는 이름으로 보내기
 
-긴 주소(`iiwlsdnjsii/reason-network-pc-...-codex`) 대신 앞에 이름만 붙이면 됩니다.
+긴 주소(`iiwlsdnjsii/reason-network-pc-...-codex`) 대신 슬랙에서 부르던 호칭 그대로 보내면 됩니다.
 조사 `야`·`아`·`요`와 `:`, `,`, `@`는 붙여도 붙이지 않아도 됩니다.
 
 | 이렇게 쓰면 | 이 세션으로 갑니다 |
 | --- | --- |
-| `코덱스`, `코덱스야`, `codex` | `agent`가 `codex`인 세션 (예: `iiwlsdnjsii/reason-network-pc-...-codex`) |
-| `클로드`, `클로드야`, `claude` | `agent`가 `claude-code`인 세션 (예: `iiwlsdnjsii/jaengpang-claude`) — 없으면 이름에 `claude`가 든 세션 |
-| `지피티`, `지피티야`, `gpt`, `chatgpt` | `agent`가 `chatgpt`/`gpt`인 세션 (예: `iiwlsdnjsii/jaengpang-gpt`, `iiwlsdnjsii/chatgpt`) |
+| `1번`, `1번지피티`, `지피티`, `지피티야`, `gpt` | `iiwlsdnjsii/jaengpang-gpt` (**1번 지피티**) |
+| `2번`, `2번클로드`, `클로드`, `클로드야`, `claude` | `iiwlsdnjsii/claude-app` (**2번 클로드** 앱) |
+| `3번`, `3번코드`, `코드`, `코드야`, `claude-code`, `claudecode` | `iiwlsdnjsii/jaengpang-claude` (**3번 코드**, agent `claude-code`) |
+| `4번`, `4번코덱스`, `코덱스`, `코덱스야`, `codex` | `agent`가 `codex`인 세션 (예: `iiwlsdnjsii/reason-network-pc-...-codex`) — **4번 코덱스** |
+| `구지피티`, `chatgpt` | `iiwlsdnjsii/chatgpt` (예전 **구지피티**) |
 
-- 같은 이름의 세션이 여러 개 접속해 있으면 코딩 에이전트(`claude-code` 등)를 먼저 고르고,
-  고른 주소와 다른 후보를 `⏳ *[주소]* 전달했어요 (다른 후보: …)` 줄에 같이 알려 줍니다.
-- 그 이름의 세션이 하나도 접속해 있지 않으면 `!who`를 보라는 한국어 안내와 오프라인 후보를 올립니다.
-- 다른 이름으로 부르고 싶으면 `.env`에 `REASON_ALIASES`를 넣으세요. (`지피티=iiwlsdnjsii/jaengpang-gpt`)
+- `jaengpang-gpt`·`claude-app`·`jaengpang-claude`처럼 이름이 고정된 호칭은 그 세션이 **접속해 있지 않으면
+  같은 계열의 다른 세션으로 대신 보내지 않고**, `!who` 안내와 오프라인 후보 주소를 올립니다.
+  (2번 클로드와 3번 코드는 서로 다른 에이전트라, 엉뚱한 세션에서 답이 오는 것보다 이유를 보여 주는 편이 낫습니다.)
+  네트워크에 그 이름의 세션이 아예 없으면 에이전트(`chatgpt`, `claude-code`, `codex`)로 맞춰 잡습니다.
+- 같은 이름의 세션이 여러 개 접속해 있으면 보낸 주소와 다른 후보를
+  `⏳ *[주소]* 전달했어요 (다른 후보: …)` 줄에 같이 알려 줍니다.
+- 조사 `야`·`아`·`요`·`님`, `:`, `,`, `@`, 마침표를 붙여도 붙이지 않아도 됩니다.
+  문장 맨 앞 낱말만 호칭으로 보고, 중간에 나오면(`오늘 코덱스 개발 잘 되고 있네`) 예전처럼 그냥 메시지로 갑니다.
+- 다른 이름·번호로 부르고 싶으면 `.env`에 `REASON_ALIASES`를 넣으세요. (`지피티=iiwlsdnjsii/jaengpang-gpt`)
+  예전 nickname(`챗지피티`, `클로드코드`)도 그대로 알아듣습니다.
 
 - 답장은 원래 메시지의 스레드에 `[대상]` 표시와 함께 달립니다.
 - `alice/*`, `repo:api`, `*` 같은 Reason Network 묶음 주소도 그대로 쓸 수 있습니다.
@@ -89,7 +98,7 @@ python3 bridge.py
 | `BRIDGE_MAX_WORKERS` | `4` | 동시에 돌리는 요청 수 |
 | `SLACK_REPLY_IN_THREAD` | `1` | `0`이면 스레드 대신 채널에 바로 올림 |
 | `REASON_BIN` | `reason` | CLI 경로가 PATH에 없을 때 직접 지정 |
-| `REASON_ALIASES` | 비움 | 부르는 이름을 직접 지정. 예: `코덱스=iiwlsdnjsii/...,지피티=iiwlsdnjsii/jaengpang-gpt` (쉼표로 여러 개, `=` 없으면 무시) |
+| `REASON_ALIASES` | 비움 | 부르는 이름을 직접 지정. 예: `1번=iiwlsdnjsii/jaengpang-gpt,3번=iiwlsdnjsii/jaengpang-claude` (쉼표로 여러 개, `=` 없으면 무시) |
 
 ## 계속 켜 두기
 

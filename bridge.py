@@ -53,8 +53,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 HELP_TEXT = """*Reason 브리지 명령*
 
 • `!who` 또는 `누구` — 지금 네트워크에 있는 세션 보기
-• `코덱스야 …`, `클로드야 …`, `지피티야 …` — 부르는 이름으로 바로 보내기
-    예) `코덱스야 수신 확인해줘`
+• `1번 …`, `2번 …`, `3번 …`, `4번 …` 또는 `지피티야 …`, `클로드야 …`, `코드야 …`, `코덱스야 …` — 부르는 이름으로 바로 보내기
+    예) `3번 수신 확인해줘`
+    예) `코드야 수신확인되니?`
     예) `클로드: 이거 봐줘`
     예) `@지피티, 지금 뭐 해?`
 • `@대상 메시지` 또는 `대상: 메시지` — 그 세션에 물어보고 답 받기
@@ -64,8 +65,13 @@ HELP_TEXT = """*Reason 브리지 명령*
 • 아무 표시 없이 그냥 쓰면 `@all`과 같아요 (세션이 하나뿐이면 그 세션에 갑니다)
 • `!help` 또는 `도움말` — 이 도움말
 
-*부르는 이름*: `코덱스`·`코덱스야` → codex 세션, `클로드`·`클로드야` → claude-code 세션,
-`지피티`·`gpt`·`chatgpt` → chatgpt 세션. 다른 이름으로 부르고 싶으면 `REASON_ALIASES`로 정할 수 있어요.
+*부르는 이름* (`야`·`아`·`:`는 붙여도 되고 안 붙여도 돼요)
+1. `1번`·`1번지피티`·`지피티`·`gpt` → 1번 지피티 (`jaengpang-gpt`)
+2. `2번`·`2번클로드`·`클로드` → 2번 클로드 앱 (`claude-app`)
+3. `3번`·`3번코드`·`코드`·`claude-code` → 3번 코드 (`jaengpang-claude`)
+4. `4번`·`4번코덱스`·`코덱스`·`codex` → 4번 코덱스 (codex 세션)
+
+예전 지피티는 `구지피티`·`chatgpt`로 부르면 됩니다. 다른 이름으로 부르고 싶으면 `REASON_ALIASES`로 정할 수 있어요.
 
 대상 주소는 `person/session` 형식이고, 네트워크에서 이름이 유일하면 `session`만 써도 됩니다.
 `alice/*`, `repo:api`, `*` 같은 묶음 주소도 그대로 됩니다."""
@@ -204,31 +210,79 @@ ALL_WORDS = {"all", "*", "전체", "모두", "다들"}
 
 
 # --- 부르는 이름(별명) ------------------------------------------------------
-# `코덱스야`, `클로드:`, `@지피티,` 처럼 앞 낱말만 보고 대상 세션을 골라 준다.
+# `1번`, `코드야`, `클로드:`, `@지피티,` 처럼 앞 낱말만 보고 대상 세션을 골라 준다.
 
 VOCATIVE_SUFFIXES = ("야", "아", "요", "님")
 EDGE_PUNCT_RE = re.compile(
     r"^[\s,.;:!?~…·\"'`\[\]()<>@#]+|[\s,.;:!?~…·\"'`\[\]()<>@#]+$"
 )
 
+# 슬랙에서 정한 호칭 그대로: 1번 지피티 / 2번 클로드 / 3번 코드 / 4번 코덱스 (+ 구지피티)
 ALIAS_WORDS = {
-    "코덱스": "codex",
-    "codex": "codex",
+    # 1번 지피티
+    "1번": "gpt",
+    "1번지피티": "gpt",
+    "지피티": "gpt",
+    "gpt": "gpt",
+    # 2번 클로드 앱
+    "2번": "claude",
+    "2번클로드": "claude",
     "클로드": "claude",
     "claude": "claude",
-    "클로드코드": "claude",
-    "claude-code": "claude",
-    "지피티": "gpt",
-    "챗지피티": "gpt",
-    "gpt": "gpt",
-    "chatgpt": "gpt",
+    "클로드앱": "claude",
+    "claude-app": "claude",
+    # 3번 코드 (claude-code)
+    "3번": "code",
+    "3번코드": "code",
+    "코드": "code",
+    "클로드코드": "code",
+    "claude-code": "code",
+    "claudecode": "code",
+    # 4번 코덱스
+    "4번": "codex",
+    "4번코덱스": "codex",
+    "코덱스": "codex",
+    "codex": "codex",
+    # 예전 지피티는 이름을 붙여서 부를 때만
+    "구지피티": "chatgpt",
+    "챗지피티": "chatgpt",
+    "chatgpt": "chatgpt",
 }
 
-# key -> (그 에이전트로 붙은 세션 우선, 이름에 이 낱말이 든 세션 차선)
+# key -> (먼저 고를 세션 이름, 그 에이전트로 붙은 세션, 이름에 이 낱말이 든 세션)
+# `prefer`에 적은 이름의 세션을 가장 먼저 고른다. 같은 계열 세션이 여럿 있어도
+# (예: chatgpt·jaengpang-gpt·pongdang-blog …) 슬랙에서 부르던 그 세션으로 간다.
 ALIAS_SPECS = {
-    "codex": {"label": "코덱스", "agents": ("codex",), "names": ("codex",)},
-    "claude": {"label": "클로드", "agents": ("claude-code", "claude"), "names": ("claude",)},
-    "gpt": {"label": "지피티", "agents": ("chatgpt", "gpt"), "names": ("gpt", "chatgpt")},
+    "gpt": {
+        "label": "1번 지피티",
+        "prefer": ("jaengpang-gpt",),
+        "agents": ("chatgpt", "gpt"),
+        "names": ("gpt", "chatgpt"),
+    },
+    "claude": {
+        "label": "2번 클로드",
+        "prefer": ("claude-app",),
+        "agents": ("claude-app", "claude"),
+        "names": (),
+    },
+    "code": {
+        "label": "3번 코드",
+        "prefer": ("jaengpang-claude",),
+        "agents": ("claude-code",),
+        "names": (),
+    },
+    "codex": {
+        "label": "4번 코덱스",
+        "prefer": (),
+        "agents": ("codex",),
+        "names": ("codex",),
+    },
+    "chatgpt": {
+        "label": "구지피티",
+        "prefer": ("chatgpt",),
+        "agents": ("chatgpt",),
+        "names": ("chatgpt",),
+    },
 }
 
 
@@ -270,11 +324,21 @@ def session_name(session: dict) -> str:
     return name.lower()
 
 
+def is_preferred_session(session: dict, spec: dict) -> bool:
+    """`prefer`에 적힌 이름의 세션인가 (이름 또는 주소 끝부분으로 비교)."""
+    prefer = tuple(str(p).lower() for p in spec.get("prefer") or ())
+    if not prefer:
+        return False
+    tail = str(session.get("address") or "").split("/")[-1].lower()
+    return session_name(session) in prefer or tail in prefer
+
+
 def rank_alias_sessions(key: str, sessions: list[dict]) -> list[dict]:
     """별명에 맞는 세션을 고르기 좋은 순서로 돌려준다.
 
-    1) 그 에이전트로 붙은 세션(codex, claude-code …)을 먼저
-    2) 이름에 그 이름이 들어간 세션(codex, claude …)을 다음으로
+    0) `prefer`에 적힌 세션(예: 1번 지피티 `jaengpang-gpt`)을 가장 먼저
+    1) 그 에이전트로 붙은 세션(codex, claude-code …)
+    2) 이름에 그 이름이 들어간 세션(codex, claude …)
     3) 그 안에서 이름이 짧고 단순한 세션(프로젝트 접두사가 붙은 것보다)을 먼저
     """
     spec = ALIAS_SPECS[key]
@@ -286,10 +350,12 @@ def rank_alias_sessions(key: str, sessions: list[dict]) -> list[dict]:
             continue
         agent = str(session.get("agent") or "").lower()
         name = session_name(session)
-        if agent in agents:
+        if is_preferred_session(session, spec):
             tier = 0
-        elif any(n in name for n in names):
+        elif agent in agents:
             tier = 1
+        elif any(n in name for n in names):
+            tier = 2
         else:
             continue
         sort_key = (tier, name.count("-"), len(name), str(session["address"]))
@@ -303,15 +369,34 @@ def resolve_alias(
     live_sessions: list[dict],
     all_sessions: list[dict] | None = None,
 ) -> tuple[str | None, list[str], list[str]]:
-    """별명 -> (보낼 주소, 접속 중인 다른 후보, 오프라인 후보)."""
+    """별명 -> (보낼 주소, 접속 중인 다른 후보, 오프라인 후보).
+
+    `prefer`에 적힌 세션(1번 지피티 `jaengpang-gpt` 등)이 지금 접속해 있으면 그 세션으로
+    보낸다. 그 세션이 목록에는 있는데 접속해 있지 않으면, 같은 계열의 다른 세션으로
+    대신 보내지 않고 오프라인 후보로 알려 준다. (2번 클로드와 3번 코드는 다른 에이전트라
+    엉뚱한 세션에 말을 거는 것보다 안 되는 이유를 보여 주는 편이 낫다.)
+    """
     cleaned = clean_alias_word(word).lower()
     if cleaned in CUSTOM_ALIASES:
         return CUSTOM_ALIASES[cleaned], [], []
     key = ALIAS_WORDS.get(cleaned)
     if not key:
         return None, [], []
+    spec = ALIAS_SPECS[key]
 
     ranked = rank_alias_sessions(key, live_sessions)
+    preferred_live = [s for s in ranked if is_preferred_session(s, spec)]
+    if preferred_live:
+        best = preferred_live[0]
+        others = [str(s["address"]) for s in ranked if s is not best]
+        return str(best["address"]), others, []
+
+    all_ranked = rank_alias_sessions(key, all_sessions or [])
+    if spec.get("prefer"):
+        preferred_all = [s for s in all_ranked if is_preferred_session(s, spec)]
+        if preferred_all:  # 목록에는 있는데 접속 중이 아님
+            return None, [], [str(s["address"]) for s in preferred_all]
+
     if ranked:
         target = str(ranked[0]["address"])
         others = [str(s["address"]) for s in ranked[1:]]
@@ -319,7 +404,7 @@ def resolve_alias(
 
     offline = [
         str(s["address"])
-        for s in rank_alias_sessions(key, all_sessions or [])
+        for s in all_ranked
         if str(s.get("status") or "").lower() == "offline"
     ]
     return None, [], offline
