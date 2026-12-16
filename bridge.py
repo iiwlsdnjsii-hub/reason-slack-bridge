@@ -45,8 +45,8 @@ SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN", "").strip()
 SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "").strip()
 
 REASON_BIN = os.environ.get("REASON_BIN", "reason").strip() or "reason"
-REASON_TIMEOUT = _int_env("REASON_TIMEOUT", 180)  # 한 세션의 답을 기다리는 시간(초)
-MAX_WORKERS = _int_env("BRIDGE_MAX_WORKERS", 4)
+REASON_TIMEOUT = _int_env("REASON_TIMEOUT", 45)  # 한 세션의 답을 기다리는 시간(초)
+MAX_WORKERS = _int_env("BRIDGE_MAX_WORKERS", 12)
 REPLY_IN_THREAD = os.environ.get("SLACK_REPLY_IN_THREAD", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -62,8 +62,9 @@ HELP_TEXT = """*Reason 브리지 명령*
 • `@대상 메시지` 또는 `대상: 메시지` — 그 세션에 물어보고 답 받기
     예) `@alice/api-claude 배포 왜 실패했어?`
     예) `alice/api-claude: 테스트 좀 돌려줘`
-• `@all 메시지` — 접속 중인 모든 세션에 동시에 묻기
-• 아무 표시 없이 그냥 쓰면 `@all`과 같아요 (세션이 하나뿐이면 그 세션에 갑니다)
+• `@all 메시지` 또는 `@everyone 메시지` — 접속 중인 모든 세션에 동시에 묻기
+• 아무 표시 없이 그냥 쓰면 *기본 대상*(1번 지피티·2번 클로드·3번 코드·4번 코덱스) 중 지금 접속해 있는 세션에 갑니다
+    (`@channel`·`@here`는 떼고 보냅니다. 다른 세션은 `@세션이름`이나 `코덱스야`처럼 이름으로 부르세요)
 • `!help` 또는 `도움말` — 이 도움말
 
 *부르는 이름* (`야`·`아`·`:`는 붙여도 되고 안 붙여도 돼요)
@@ -165,11 +166,14 @@ def format_who(team: str | None, sessions: list[dict]) -> str:
     if not sessions:
         return "지금 접속해 있는 Reason 세션이 없어요.\n컴퓨터에서 `reason network`를 실행해 두면 세션이 보여요."
 
+    targets, _ = resolve_broadcast_targets(sessions)
     lines = []
     if team:
         lines.append(f"*Reason Network* · 팀 `{team}` · 세션 {len(sessions)}개")
     else:
         lines.append(f"*Reason Network* · 세션 {len(sessions)}개")
+    if targets:
+        lines.append(f"⭐ 표시한 {len(targets)}개가 이름 없이 말 걸었을 때 가는 기본 대상이에요.")
     lines.append("")
 
     for s in sessions[:40]:
@@ -184,7 +188,8 @@ def format_who(team: str | None, sessions: list[dict]) -> str:
         doing = (s.get("doing") or "").strip()
         if doing:
             bits.append(f"— {doing[:60]}")
-        lines.append("• " + " · ".join(bits))
+        mark = "⭐ " if str(s.get("address")) in targets else ""
+        lines.append(f"{mark}• " + " · ".join(bits))
 
     if len(sessions) > 40:
         lines.append(f"… 그 밖에 {len(sessions) - 40}개 더 있어요.")
@@ -417,6 +422,140 @@ def alias_label(word: str) -> str:
     return ALIAS_SPECS[key]["label"] if key else cleaned
 
 
+# --- 기본 브로드캐스트 대상 --------------------------------------------------
+# 이름 없이 말을 걸면(`<!channel>`, 그냥 메시지) 슬랙에서 부르던 1~4번 세션 중 지금
+# 접속해 있는 곳에만 보낸다. 웹/앱에만 떠 있는 나머지 세션(chatgpt, jongganote-*,
+# pongdang-* …)은 부르지 않는다. 그 세션들은 `@세션이름`이나 `코덱스야`처럼 이름을
+# 붙이거나 `@all`·`@everyone`을 써야 한다.
+BROADCAST_KEYS = ("gpt", "claude", "code", "codex")  # 1번 지피티 / 2번 클로드 / 3번 코드 / 4번 코덱스
+BROADCAST_ALL_WORD = "*"
+
+
+def parse_broadcast_targets(raw: str) -> list[str]:
+    """`REASON_BROADCAST_TARGETS="1번,2번,iiwlsdnjsii/jaengpang-claude"` -> ["1번", "2번", "…"].
+
+    `*` 하나만 적으면 접속한 모든 세션이 기본 대상이 된다.
+    """
+    return [chunk.strip() for chunk in re.split(r"[,;\n]+", raw or "") if chunk.strip()]
+
+
+BROADCAST_TARGETS_ENV = parse_broadcast_targets(os.environ.get("REASON_BROADCAST_TARGETS", ""))
+
+
+def address_tail(session: dict) -> str:
+    return str(session.get("address") or "").split("/")[-1].lower()
+
+
+def main_session(key: str, live_sessions: list[dict]) -> dict | None:
+    """호칭 하나가 가리키는 주 세션.
+
+    고정 이름(`prefer`: `jaengpang-gpt`, `claude-app`, `jaengpang-claude`)이 있는 호칭은
+    그 이름의 세션만 고른다. 그래서 `pongdang-claude`처럼 같은 에이전트로 붙은 다른
+    세션이 접속해 있어도 기본 브로드캐스트로 끌어들이지 않는다.
+    고정 이름이 없는 4번 코덱스만 `codex` 에이전트/이름으로 찾는다.
+    """
+    spec = ALIAS_SPECS[key]
+    names = tuple(str(p).lower() for p in spec.get("prefer") or ())
+    if names:
+        for session in live_sessions:
+            if session_name(session) in names or address_tail(session) in names:
+                return session
+        return None
+    ranked = rank_alias_sessions(key, live_sessions)
+    return ranked[0] if ranked else None
+
+
+def broadcast_label(pick: str) -> str:
+    """`1번` -> `1번 지피티`, 주소/이름은 그대로."""
+    cleaned = clean_alias_word(pick).lower()
+    if cleaned in BROADCAST_KEYS:
+        return ALIAS_SPECS[cleaned]["label"]
+    key = ALIAS_WORDS.get(cleaned)
+    return ALIAS_SPECS[key]["label"] if key else pick
+
+
+def resolve_broadcast_pick(pick: str, live_sessions: list[dict]) -> str | None:
+    """기본 대상 하나(`1번`, `코덱스`, `jaengpang-gpt`, `iiwlsdnjsii/x`) -> 접속 중인 주소.
+
+    `gpt`/`claude` 같은 내부 키는 주 세션만 본다(같은 에이전트의 다른 세션으로 대신 가지 않는다).
+    """
+    cleaned = clean_alias_word(pick)
+    low = cleaned.lower()
+    if low in BROADCAST_KEYS:
+        session = main_session(low, live_sessions)
+        return str(session["address"]) if session else None
+    if low in CUSTOM_ALIASES:
+        want = CUSTOM_ALIASES[cleaned.lower()].lower()
+        for session in live_sessions:
+            if str(session.get("address") or "").lower() == want:
+                return str(session["address"])
+        return None
+    key = ALIAS_WORDS.get(low)
+    if key:
+        session = main_session(key, live_sessions)
+        return str(session["address"]) if session else None
+    want = (pick or "").strip().lower()
+    for session in live_sessions:
+        if (
+            str(session.get("address") or "").lower() == want
+            or address_tail(session) == want
+            or session_name(session) == want
+        ):
+            return str(session["address"])
+    return None
+
+
+def resolve_broadcast_targets(live_sessions: list[dict]) -> tuple[list[str], list[str]]:
+    """기본 브로드캐스트 대상 -> (접속 중인 주소들, 접속하지 않은 대상 이름들)."""
+    picks = list(BROADCAST_TARGETS_ENV) or list(BROADCAST_KEYS)
+    targets: list[str] = []
+    missing: list[str] = []
+    for pick in picks:
+        if pick.strip() == BROADCAST_ALL_WORD:
+            for session in live_sessions:
+                address = str(session.get("address") or "")
+                if address and address not in targets:
+                    targets.append(address)
+            continue
+        address = resolve_broadcast_pick(pick, live_sessions)
+        if address:
+            if address not in targets:
+                targets.append(address)
+        else:
+            missing.append(broadcast_label(pick))
+    return targets, missing
+
+
+def broadcast_empty_hint(missing: list[str] | None = None) -> str:
+    """부를 세션이 하나도 없을 때 올릴 안내 (웹/앱 세션으로 대신 보내지 않는다)."""
+    lines = ["지금 부를 세션이 접속해 있지 않아 보내지 않았어요."]
+    if missing:
+        lines.append("접속하지 않은 대상: " + ", ".join(f"`{m}`" for m in missing[:6]))
+    lines.append("`!who`로 지금 접속한 세션을 확인해 주세요.")
+    lines.append("다른 세션에 보내려면 `@세션이름 메시지`처럼 이름을 붙이거나 `@all`·`@everyone`을 쓰세요.")
+    return "\n".join(lines)
+
+
+# 슬랙이 끼워 넣는 브로드캐스트 표시(`<!channel>` 등)는 본문에서 뗀다.
+BROADCAST_TOKEN_RE = re.compile(
+    r"[ \t]*<!(?:channel|here|everyone|subteam\^[^>]*)(?:\|[^>]*)?>[ \t]*"
+)
+# `<!everyone>`·`@everyone`·`@every`는 "접속한 모든 세션"을 뜻한다.
+EVERYONE_RE = re.compile(r"<!everyone(?:\|[^>]*)?>|(?:^|\s)@every(?:one)?(?=[\s,.;:!?~…]|$)", re.IGNORECASE)
+
+
+def split_everyone(text: str) -> tuple[bool, str]:
+    """`<!everyone>`·`@everyone`·`@every` -> (모두에게인지, 표시를 뺀 본문)."""
+    text = text or ""
+    if not EVERYONE_RE.search(text):
+        return False, text
+    return True, EVERYONE_RE.sub("", text)
+
+
+# `@channel`·`@here`를 글자로 친 경우도 같이 떼어 낸다. (슬랙은 보통 `<!channel>`로 보낸다)
+CHANNEL_WORD_RE = re.compile(r"[ \t]*(?:@channel|@here)(?=[\s,.;:!?~…]|$)", re.IGNORECASE)
+
+
 def strip_mentions(text: str) -> str:
     text = (text or "").replace("\u00a0", " ")
     # `<@U123|iiwlsdnjsii>/jaengpang-claude` -> `iiwlsdnjsii/jaengpang-claude`
@@ -424,6 +563,8 @@ def strip_mentions(text: str) -> str:
     text = MENTION_PATH_RE.sub(
         lambda m: (f"{m.group(1)}/" if m.group(1) else "@") + m.group(2), text
     )
+    text = BROADCAST_TOKEN_RE.sub(" ", text)
+    text = CHANNEL_WORD_RE.sub("", text)
     return MENTION_RE.sub(" ", text).strip()
 
 
@@ -468,7 +609,12 @@ def split_target(body: str) -> tuple[str | None, str]:
 
 
 def parse_command(text: str) -> tuple[str, str, str]:
-    """(종류, 대상, 본문). 종류: help | who | alias | ask | broadcast"""
+    """(종류, 대상, 본문). 종류: help | who | alias | ask | broadcast
+
+    broadcast의 대상은 `*`(접속한 모든 세션 — `@all`·`@everyone`)이거나 `""`(이름 없이
+    그냥 쓴 메시지 — 기본 대상 1~4번)입니다.
+    """
+    everyone, text = split_everyone(text)
     body = strip_mentions(text)
     low = body.lower()
     if low in HELP_WORDS:
@@ -494,8 +640,10 @@ def parse_command(text: str) -> tuple[str, str, str]:
         return "help", "", ""
     if body.startswith("@") and target is None:
         return "help", "", ""
-    if target is None or target == "*":
+    if target == "*" or everyone:
         return "broadcast", "*", message
+    if target is None:
+        return "broadcast", "", message
     return "ask", target, message
 
 
@@ -668,17 +816,15 @@ def handle(client, event: dict, logger) -> None:
         EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, placeholder)
         return
 
-    # kind == "broadcast": 접속 중인 세션마다 따로 묻는다
+    # kind == "broadcast": 이름 없이 쓴 메시지는 기본 대상(1~4번) 중 접속한 세션에만,
+    # `@all`/`@everyone`은 접속한 모든 세션에 따로 묻는다.
     try:
-        _, sessions = network_info()
-        targets = []
-        for s in sessions:
-            if s["address"] not in targets:
-                targets.append(s["address"])
+        _, sessions = network_info(include_offline=True)
+        live = [s for s in sessions if str(s.get("status") or "").lower() != "offline"]
     except ReasonError:
-        targets = []  # who를 못 읽으면 묶음 주소로 그냥 보낸다
+        live = None  # who를 못 읽으면 묶음 주소로 그냥 보낸다
 
-    if not targets:
+    if live is None:
         if not REASON_BIN or not shutil.which(REASON_BIN):
             post(client, channel, thread_ts, INSTALL_HINT)
             return
@@ -686,16 +832,39 @@ def handle(client, event: dict, logger) -> None:
         EXECUTOR.submit(run_ask, client, channel, thread_ts, "*", message, placeholder)
         return
 
+    if target == "*":
+        targets, missing = [], []
+        for s in live:
+            address = str(s.get("address") or "")
+            if address and address not in targets:
+                targets.append(address)
+    else:
+        targets, missing = resolve_broadcast_targets(live)
+
+    if not targets:
+        post(client, channel, thread_ts, broadcast_empty_hint(missing))
+        return
+
     if len(targets) == 1:
-        target = targets[0]
-        placeholder = post(client, channel, thread_ts, f"⏳ *[{target}]* 전달했어요 · 답을 기다리는 중…")
-        EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, placeholder)
+        only = targets[0]
+        placeholder = post(client, channel, thread_ts, f"⏳ *[{only}]* 전달했어요 · 답을 기다리는 중…")
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, only, message, placeholder)
         return
 
     listed = ", ".join(f"`{t}`" for t in targets[:8])
     if len(targets) > 8:
         listed += f" 외 {len(targets) - 8}개"
-    post(client, channel, thread_ts, f"⏳ {len(targets)}개 세션에 전달했어요 ({listed}) · 답 오는 대로 올릴게요.")
+    note = ""
+    if target != "*":
+        skipped = len([s for s in live if str(s.get("address") or "") not in targets])
+        if skipped:
+            note = f" · 나머지 {skipped}개 세션은 이름을 붙여 부르면 답해요"
+    post(
+        client,
+        channel,
+        thread_ts,
+        f"⏳ {len(targets)}개 세션에 전달했어요 ({listed}){note} · 답 오는 대로 올릴게요.",
+    )
     for target in targets:
         EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, None)
 

@@ -11,14 +11,14 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 
 | Slack에서 이렇게 쓰면 | 이렇게 동작합니다 |
 | --- | --- |
-| `!who` 또는 `누구` | 지금 네트워크에 있는 세션·에이전트·상태 목록 |
+| `!who` 또는 `누구` | 지금 네트워크에 있는 세션·에이전트·상태 목록 (⭐ = 이름 없이 말 걸 때 가는 기본 대상) |
 | `3번 수신 확인해줘` | 부르는 이름(번호)으로 바로 전달 (아래 “부르는 이름” 참고) |
 | `코드야 수신확인되니?` | 위와 같음 (`이름`/`이름야` 형식) |
 | `클로드: 이거 봐줘` | 위와 같음 (`이름: 메시지` 형식) |
 | `@alice/api-claude 배포 왜 실패했어?` | 그 세션에 묻고 답을 그대로 올림 |
 | `alice/api-claude: 테스트 좀 돌려줘` | 위와 같음 (`대상: 메시지` 형식) |
-| `@all 지금 뭐 하고 있어?` | 접속 중인 모든 세션에 동시에 묻고, 세션별 답을 따로 올림 |
-| 표시 없이 그냥 메시지 | `@all`과 같습니다 (세션이 하나면 그 세션에) |
+| `@all 지금 뭐 하고 있어?` | 접속 중인 **모든** 세션에 동시에 묻고, 세션별 답을 따로 올림 (`@everyone`도 같음) |
+| 표시 없이 그냥 메시지 / `<!channel>` | **기본 대상**(1~4번 중 접속한 세션)에만 동시에 묻습니다 (아래 “기본 브로드캐스트 대상” 참고) |
 | `!help` 또는 `도움말` | 명령 도움말 |
 
 ### 부르는 이름으로 보내기
@@ -48,7 +48,32 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 - 답장은 기본적으로 카톡처럼 채널 본문에 `[대상]` 표시와 함께 바로 달립니다. 스레드에 달리게 하려면 `.env`에 `SLACK_REPLY_IN_THREAD=true`를 넣으세요.
 - `alice/*`, `repo:api`, `*` 같은 Reason Network 묶음 주소도 그대로 쓸 수 있습니다.
 - 봇 메시지는 무시하므로 에이전트끼리 무한히 되받지 않습니다.
-- 답이 늦으면 `REASON_TIMEOUT`(기본 180초) 뒤에 한국어로 안내합니다.
+- 답이 늦으면 `REASON_TIMEOUT`(기본 45초) 뒤에 한국어로 안내합니다.
+
+### 기본 브로드캐스트 대상
+
+이름 없이 말을 걸면(`<!channel> 전부 소리질러`, `다들 준비됐어?`) **1~4번 세션 중 지금 접속해 있는 곳에만** 갑니다.
+
+| 순서 | 기본 대상 | 세션 |
+| --- | --- | --- |
+| 1 | 1번 지피티 | `iiwlsdnjsii/jaengpang-gpt` |
+| 2 | 2번 클로드 | `iiwlsdnjsii/claude-app` |
+| 3 | 3번 코드 | `iiwlsdnjsii/jaengpang-claude` |
+| 4 | 4번 코덱스 | `agent`가 `codex`인 세션 |
+
+- `<!channel>`·`<!here>` 같은 슬랙 브로드캐스트 표시는 떼고 보냅니다.
+- 나머지 세션(`chatgpt`, `jongganote-*`, `pongdang-*` …)은 기본 대상에서 빠집니다.
+  그 세션에 보내려면 `@pongdang-claude …`, `코덱스야 …`처럼 **이름을 붙이거나** `@all`·`@everyone`을 쓰세요.
+  (`<!everyone>`·`@everyone`·`@every`는 접속한 모든 세션을 뜻합니다.)
+- 1~4번이 하나도 접속해 있지 않으면 잠든 세션으로 대신 보내지 않고 `!who` 안내만 올립니다.
+  `!who` 목록에서 ⭐ 표시가 기본 대상입니다.
+- 기본 대상을 바꾸고 싶으면 `.env`에 `REASON_BROADCAST_TARGETS`를 넣으세요.
+  호칭·세션 이름·주소를 쉼표로 적으면 되고, `*` 하나면 접속한 모든 세션이 기본 대상이 됩니다.
+  ```ini
+  REASON_BROADCAST_TARGETS=1번,2번,3번,4번
+  # REASON_BROADCAST_TARGETS=1번,iiwlsdnjsii/pongdang-claude
+  # REASON_BROADCAST_TARGETS=*
+  ```
 
 ## 설치 (3단계)
 
@@ -94,10 +119,11 @@ python3 bridge.py
 | `SLACK_BOT_TOKEN` | (필수) | `xoxb-…` Bot Token |
 | `SLACK_APP_TOKEN` | (필수) | `xapp-…` App-Level Token (`connections:write`) |
 | `SLACK_CHANNEL_ID` | 비움 | 넣으면 그 채널에서만 동작 (`C…` 채널 ID) |
-| `REASON_TIMEOUT` | `180` | 한 세션의 답을 기다리는 시간(초) |
-| `BRIDGE_MAX_WORKERS` | `4` | 동시에 돌리는 요청 수 |
+| `REASON_TIMEOUT` | `45` | 한 세션의 답을 기다리는 시간(초) |
+| `BRIDGE_MAX_WORKERS` | `12` | 동시에 돌리는 요청 수 (1~4번이 한꺼번에 답해도 줄 서지 않게) |
 | `SLACK_REPLY_IN_THREAD` | `false` | 기본은 카톡처럼 채널 본문에 바로 답장. `true`면 원래 메시지의 스레드에 답장 |
 | `REASON_BIN` | `reason` | CLI 경로가 PATH에 없을 때 직접 지정 |
+| `REASON_BROADCAST_TARGETS` | 비움 | 이름 없이 쓴 메시지가 갈 기본 대상. 비우면 1~4번(접속한 것만). 예: `1번,2번,3번,4번`, `*`(모든 세션) |
 | `REASON_ALIASES` | 비움 | 부르는 이름을 직접 지정. 예: `1번=iiwlsdnjsii/jaengpang-gpt,3번=iiwlsdnjsii/jaengpang-claude` (쉼표로 여러 개, `=` 없으면 무시) |
 
 ## 계속 켜 두기
@@ -135,6 +161,7 @@ journalctl --user -u reason-bridge -f
 | `reason` CLI를 찾을 수 없어요 | 터미널에서 `reason network`가 동작하는지, 서비스 실행 환경의 PATH 확인 |
 | `!who`가 비어 있음 | 메시지를 받을 세션이 그 컴퓨터에서 `reason network`로 떠 있어야 합니다 |
 | 답이 계속 안 옴 | 세션이 `busy`인지 `!who`로 확인, `REASON_TIMEOUT` 늘리기 |
+| `<!channel>`로 보냈는데 일부 세션만 답함 | 정상입니다. 이름 없이 쓴 메시지는 기본 대상(1~4번)에만 갑니다. 모든 세션은 `@all`·`@everyone` |
 
 ## 파일
 
@@ -146,4 +173,4 @@ journalctl --user -u reason-bridge -f
 ## 참고
 
 - Reason Network 문서: https://docs.reason.bot/docs/network
-- CLI 요약: `reason network who`, `reason network <대상> "<메시지>" --timeout 180`, `reason network send <대상> "<메시지>"`
+- CLI 요약: `reason network who`, `reason network <대상> "<메시지>" --timeout 45`, `reason network send <대상> "<메시지>"`
