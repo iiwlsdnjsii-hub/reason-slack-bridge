@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Reason Network <-> Slack 브리지 (Socket Mode).
+
+Slack 채널에 쓴 메시지를 `reason network` CLI로 세션에 넘기고,
+돌아온 답장을 Slack 스레드에 그대로 올린다.
+
+    python3 bridge.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from dotenv import load_dotenv
+from slack_bolt import App
+from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+load_dotenv()
+
+
+# ---------------------------------------------------------------- 설정
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN", "").strip()
+SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "").strip()
+
+REASON_BIN = os.environ.get("REASON_BIN", "reason").strip() or "reason"
+REASON_TIMEOUT = _int_env("REASON_TIMEOUT", 180)  # 한 세션의 답을 기다리는 시간(초)
+MAX_WORKERS = _int_env("BRIDGE_MAX_WORKERS", 4)
+REPLY_IN_THREAD = os.environ.get("SLACK_REPLY_IN_THREAD", "1").lower() not in {"0", "false", "no"}
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+HELP_TEXT = """*Reason 브리지 명령*
+
+• `!who` 또는 `누구` — 지금 네트워크에 있는 세션 보기
+• `@대상 메시지` 또는 `대상: 메시지` — 그 세션에 물어보고 답 받기
+    예) `@alice/api-claude 배포 왜 실패했어?`
+    예) `alice/api-claude: 테스트 좀 돌려줘`
+• `@all 메시지` — 접속 중인 모든 세션에 동시에 묻기
+• 아무 표시 없이 그냥 쓰면 `@all`과 같아요 (세션이 하나뿐이면 그 세션에 갑니다)
+• `!help` 또는 `도움말` — 이 도움말
+
+대상 주소는 `person/session` 형식이고, 네트워크에서 이름이 유일하면 `session`만 써도 됩니다.
+`alice/*`, `repo:api`, `*` 같은 묶음 주소도 그대로 됩니다."""
+
+INSTALL_HINT = (
+    "`reason` CLI를 찾을 수 없어요. 이 컴퓨터에서 아래를 한 번 실행해 주세요.\n"
+    "```curl -fsSL https://reasonmachines.com/install.sh | bash -s -- network```"
+)
+
+GENERIC_ERROR_HINT = "대상 주소는 `!who`로 확인할 수 있어요."
+
+
+# ---------------------------------------------------------------- Reason CLI
+
+
+class ReasonError(Exception):
+    """CLI 호출 실패. 메시지는 Slack에 그대로 올릴 한국어 문장."""
+
+
+class ReasonTimeout(ReasonError):
+    pass
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text or "")
+
+
+def _run_cli(args: list[str], timeout: float) -> str:
+    binary = shutil.which(REASON_BIN)
+    if not binary:
+        raise ReasonError(INSTALL_HINT)
+    try:
+        proc = subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise ReasonTimeout(
+            f"{REASON_TIMEOUT}초 안에 답이 오지 않았어요. 세션이 바쁘거나 꺼져 있을 수 있어요. (`REASON_TIMEOUT`로 늘릴 수 있어요)"
+        ) from None
+    except OSError as exc:
+        raise ReasonError(f"`reason` 실행이 실패했어요: {exc}") from None
+
+    out = _strip_ansi(proc.stdout).strip()
+    err = _strip_ansi(proc.stderr).strip()
+    if proc.returncode != 0:
+        detail = err or out or f"종료 코드 {proc.returncode}"
+        raise ReasonError(f"`reason network`가 실패했어요.\n```{detail}```\n{GENERIC_ERROR_HINT}")
+    return out
+
+
+def network_info() -> tuple[str | None, list[dict]]:
+    """`reason network who --json` -> (팀 이름, 오프라인이 아닌 세션 목록)."""
+    out = _run_cli(["network", "who", "--json"], 60)
+    try:
+        data = json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        raise ReasonError("`reason network who --json` 결과를 읽지 못했어요. CLI를 최신 버전으로 올려 주세요.") from None
+
+    if isinstance(data, list):  # 아주 옛 버전: 세션 배열만
+        sessions, team = data, None
+    elif isinstance(data, dict):
+        if data.get("error"):
+            raise ReasonError(f"`reason network who` 오류: {data['error']}")
+        sessions = data.get("sessions") or []
+        team = data.get("team") or data.get("team_name")
+    else:
+        sessions, team = [], None
+
+    live = [
+        s
+        for s in sessions
+        if isinstance(s, dict) and s.get("address") and s.get("status") != "offline"
+    ]
+    return team, live
+
+
+def ask(target: str, message: str) -> str:
+    """한 세션(또는 묶음 주소)에 묻고 답을 기다린다."""
+    args = ["network", target, message, "--timeout", str(REASON_TIMEOUT)]
+    if message.startswith("-"):  # 메시지가 옵션처럼 보이면 확실히 위치 인자로 넘긴다
+        args = ["network", "--timeout", str(REASON_TIMEOUT), "--", target, message]
+    return _run_cli(args, REASON_TIMEOUT + 20)
+
+
+def format_who(team: str | None, sessions: list[dict]) -> str:
+    if not sessions:
+        return "지금 접속해 있는 Reason 세션이 없어요.\n컴퓨터에서 `reason network`를 실행해 두면 세션이 보여요."
+
+    lines = []
+    if team:
+        lines.append(f"*Reason Network* · 팀 `{team}` · 세션 {len(sessions)}개")
+    else:
+        lines.append(f"*Reason Network* · 세션 {len(sessions)}개")
+    lines.append("")
+
+    for s in sessions[:40]:
+        bits = [f"`{s['address']}`"]
+        if s.get("agent"):
+            bits.append(str(s["agent"]))
+        if s.get("status"):
+            bits.append(str(s["status"]))
+        where = "@".join(x for x in (s.get("repo"), s.get("branch")) if x)
+        if where:
+            bits.append(where)
+        doing = (s.get("doing") or "").strip()
+        if doing:
+            bits.append(f"— {doing[:60]}")
+        lines.append("• " + " · ".join(bits))
+
+    if len(sessions) > 40:
+        lines.append(f"… 그 밖에 {len(sessions) - 40}개 더 있어요.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 메시지 해석
+
+NAME = r"[A-Za-z0-9][A-Za-z0-9_.\-]*"
+SESSION = rf"{NAME}/{NAME}"           # alice/api-claude
+PERSON_STAR = rf"{NAME}/\*"            # alice/*
+REPO = rf"{NAME}:{NAME}"               # repo:api
+TARGET = rf"\*|{SESSION}|{PERSON_STAR}|{REPO}"
+TARGET_RE = re.compile(rf"(?:{TARGET})")
+AT_TARGET_RE = re.compile(rf"(?:{TARGET}|{NAME})")
+TOKEN_RE = re.compile(r"^(\S+)\s+([\s\S]+)$")
+MENTION_RE = re.compile(r"<@[A-Za-z0-9]+>")
+
+HELP_WORDS = {"!help", "help", "/help", "도움말", "!도움말", "?"}
+WHO_WORDS = {"!who", "who", "/who", "누구", "!누구", "세션", "!세션"}
+ALL_WORDS = {"all", "*", "전체", "모두", "다들"}
+
+
+def strip_mentions(text: str) -> str:
+    return MENTION_RE.sub(" ", text or "").replace("\u00a0", " ").strip()
+
+
+def split_target(body: str) -> tuple[str | None, str]:
+    """`@대상 msg`, `대상: msg`, `대상 msg`, `@all msg` -> (대상, 메시지).
+
+    맨 앞 낱말이 세션 주소(`person/session`, `alice/*`, `repo:api`, `*`) 모양일 때만
+    대상을 알아듣고, 아니면 문장 전체가 메시지가 됩니다. (`Note: ...` 같은 문장 보호)
+    """
+    body = body.strip()
+    m = TOKEN_RE.match(body)
+    if not m:
+        return None, body
+
+    token, rest = m.group(1), m.group(2).strip()
+    candidate: str | None = None
+    if token.startswith("@"):
+        candidate = token[1:]
+        if candidate.endswith(":"):
+            candidate = candidate[:-1]
+        if candidate.lower() in ALL_WORDS:
+            return "*", rest
+        if not AT_TARGET_RE.fullmatch(candidate):
+            return None, body
+        return candidate, rest
+    if token.endswith("]"):  # `<#C123|channel>` 같은 것
+        return None, body
+    if token.endswith(":"):
+        head = token[:-1]
+        if any(ch in head for ch in "/:"):
+            candidate = head
+    elif any(ch in token for ch in "/:"):
+        candidate = token.rstrip(":")
+        if not TARGET_RE.fullmatch(candidate):
+            candidate = None
+
+    if candidate and TARGET_RE.fullmatch(candidate):
+        if candidate.lower() in ALL_WORDS or candidate == "*":
+            return "*", rest
+        return candidate, rest
+    return None, body
+
+
+def parse_command(text: str) -> tuple[str, str, str]:
+    """(종류, 대상, 본문). 종류: help | who | ask | broadcast"""
+    body = strip_mentions(text)
+    low = body.lower()
+    if low in HELP_WORDS:
+        return "help", "", ""
+    if low in WHO_WORDS:
+        return "who", "", ""
+    target, message = split_target(body)
+    if not message:
+        return "help", "", ""
+    if body.startswith("@") and target is None:
+        return "help", "", ""
+    if target is None or target == "*":
+        return "broadcast", "*", message
+    return "ask", target, message
+
+
+# ---------------------------------------------------------------- Slack 출력
+
+
+def to_slack_mrkdwn(text: str) -> str:
+    """에이전트의 마크다운을 Slack mrkdwn에 가깝게 바꾼다. 코드 블록 안은 건드리지 않는다."""
+    out = []
+    for part in re.split(r"(```[\s\S]*?```)", text):
+        if part.startswith("```"):
+            out.append(part)
+            continue
+        part = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"<\2|\1>", part)
+        part = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", part)
+        part = re.sub(r"^(#{1,6})\s*(.+)$", r"*\2*", part, flags=re.M)
+        out.append(part)
+    return "".join(out)
+
+
+def chunks(text: str, size: int = 2800):
+    text = (text or "").strip() or "(빈 답장)"
+    while len(text) > size:
+        cut = text.rfind("\n", 0, size)
+        if cut < size // 2:
+            cut = size
+        yield text[:cut].rstrip()
+        text = text[cut:].lstrip("\n")
+    yield text
+
+
+def post(client, channel: str, thread_ts: str | None, text: str) -> str | None:
+    kwargs = {"channel": channel, "text": text, "mrkdwn": True, "unfurl_links": False}
+    if thread_ts:
+        kwargs["thread_ts"] = thread_ts
+    try:
+        return client.chat_postMessage(**kwargs).get("ts")
+    except Exception as exc:  # noqa: BLE001 - 채널 권한 문제 등은 로그만 남기고 계속
+        print(f"[bridge] Slack 전송 실패: {exc}", flush=True)
+        return None
+
+
+def deliver(client, channel: str, thread_ts: str | None, label: str, body: str, placeholder_ts: str | None = None) -> None:
+    """답장을 코드블록/길이에 맞춰 나눠 올린다. placeholder가 있으면 그 메시지를 첫 조각으로 바꾼다."""
+    parts = list(chunks(to_slack_mrkdwn(body)))
+    header = f"*[{label}]*\n" if label else ""
+    first = header + parts[0]
+
+    posted = False
+    if placeholder_ts:
+        try:
+            client.chat_update(channel=channel, ts=placeholder_ts, text=first, mrkdwn=True)
+            posted = True
+        except Exception as exc:  # noqa: BLE001
+            print(f"[bridge] 메시지 수정 실패, 새로 올립니다: {exc}", flush=True)
+    if not posted:
+        post(client, channel, thread_ts, first)
+    for part in parts[1:]:
+        post(client, channel, thread_ts, part)
+
+
+# ---------------------------------------------------------------- 실행
+
+
+EXECUTOR = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="reason")
+SEEN_LOCK = threading.Lock()
+SEEN: dict[tuple[str, str], float] = {}
+
+
+def already_handled(channel: str, ts: str) -> bool:
+    """message 이벤트와 app_mention 이벤트가 같은 메시지에 두 번 오는 것을 막는다."""
+    now = time.time()
+    with SEEN_LOCK:
+        for key, at in list(SEEN.items()):
+            if now - at > 600:
+                SEEN.pop(key, None)
+        if (channel, ts) in SEEN:
+            return True
+        SEEN[(channel, ts)] = now
+        return False
+
+
+def run_ask(client, channel: str, thread_ts: str | None, target: str, message: str, placeholder_ts: str | None = None) -> None:
+    try:
+        answer = ask(target, message)
+    except ReasonTimeout as exc:
+        deliver(client, channel, thread_ts, target, f"⏱️ {exc}", placeholder_ts)
+        return
+    except ReasonError as exc:
+        deliver(client, channel, thread_ts, target, str(exc), placeholder_ts)
+        return
+    except Exception as exc:  # noqa: BLE001 - 작업 스레드는 절대 조용히 죽지 않게
+        deliver(client, channel, thread_ts, target, f"예상하지 못한 오류: {exc}", placeholder_ts)
+        return
+    deliver(client, channel, thread_ts, target, answer or "(빈 답장)", placeholder_ts)
+
+
+def handle(client, event: dict, logger) -> None:
+    if not event or event.get("subtype") in {"bot_message", "message_changed", "message_deleted"}:
+        return
+    if event.get("bot_id") or event.get("app_id"):  # 봇(우리 자신 포함)의 메시지는 무시
+        return
+
+    channel = event.get("channel") or ""
+    ts = event.get("ts") or ""
+    text = event.get("text") or ""
+    if not text.strip() or not channel or not ts:
+        return
+    if SLACK_CHANNEL_ID and channel != SLACK_CHANNEL_ID:
+        return
+    if already_handled(channel, ts):
+        return
+
+    thread_ts = ts if REPLY_IN_THREAD else None
+    kind, target, message = parse_command(text)
+
+    if kind == "help":
+        post(client, channel, thread_ts, HELP_TEXT)
+        return
+
+    if kind == "who":
+        try:
+            team, sessions = network_info()
+        except ReasonError as exc:
+            post(client, channel, thread_ts, str(exc))
+            return
+        post(client, channel, thread_ts, format_who(team, sessions))
+        return
+
+    if kind == "ask":
+        placeholder = post(client, channel, thread_ts, f"⏳ *[{target}]* 전달했어요 · 답을 기다리는 중…")
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, placeholder)
+        return
+
+    # kind == "broadcast": 접속 중인 세션마다 따로 묻는다
+    try:
+        _, sessions = network_info()
+        targets = []
+        for s in sessions:
+            if s["address"] not in targets:
+                targets.append(s["address"])
+    except ReasonError:
+        targets = []  # who를 못 읽으면 묶음 주소로 그냥 보낸다
+
+    if not targets:
+        if not REASON_BIN or not shutil.which(REASON_BIN):
+            post(client, channel, thread_ts, INSTALL_HINT)
+            return
+        placeholder = post(client, channel, thread_ts, "⏳ 네트워크 전체에 전달했어요 · 답을 기다리는 중…")
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, "*", message, placeholder)
+        return
+
+    if len(targets) == 1:
+        target = targets[0]
+        placeholder = post(client, channel, thread_ts, f"⏳ *[{target}]* 전달했어요 · 답을 기다리는 중…")
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, placeholder)
+        return
+
+    listed = ", ".join(f"`{t}`" for t in targets[:8])
+    if len(targets) > 8:
+        listed += f" 외 {len(targets) - 8}개"
+    post(client, channel, thread_ts, f"⏳ {len(targets)}개 세션에 전달했어요 ({listed}) · 답 오는 대로 올릴게요.")
+    for target in targets:
+        EXECUTOR.submit(run_ask, client, channel, thread_ts, target, message, None)
+
+
+# ---------------------------------------------------------------- 앱
+
+
+def build_app(verify_token: bool = True) -> App:
+    app = App(token=SLACK_BOT_TOKEN, token_verification_enabled=verify_token)
+
+    @app.event("message")
+    def on_message(event, client, logger):
+        handle(client, event, logger)
+
+    @app.event("app_mention")
+    def on_mention(event, client, logger):
+        handle(client, event, logger)
+
+    return app
+
+
+def main() -> int:
+    missing = [
+        name
+        for name, value in (("SLACK_BOT_TOKEN", SLACK_BOT_TOKEN), ("SLACK_APP_TOKEN", SLACK_APP_TOKEN))
+        if not value
+    ]
+    if missing:
+        print("환경 변수가 비어 있어요: " + ", ".join(missing), flush=True)
+        print(".env.example을 .env로 복사한 뒤 값을 채워 주세요.", flush=True)
+        return 1
+    if not SLACK_BOT_TOKEN.startswith("xoxb-"):
+        print("SLACK_BOT_TOKEN은 xoxb- 로 시작하는 Bot Token이어야 해요.", flush=True)
+        return 1
+    if not SLACK_APP_TOKEN.startswith("xapp-"):
+        print("SLACK_APP_TOKEN은 xapp- 로 시작하는 App-Level Token(connections:write)이어야 해요.", flush=True)
+        return 1
+
+    binary = shutil.which(REASON_BIN)
+    print("[bridge] 시작", flush=True)
+    print(f"[bridge] reason CLI: {binary or '없음 — 명령을 실행하면 안내를 올립니다'}", flush=True)
+    print(f"[bridge] 채널 제한: {SLACK_CHANNEL_ID or '없음 (초대된 모든 채널)'}", flush=True)
+    print(f"[bridge] 답 대기: {REASON_TIMEOUT}초 · 동시 작업 {MAX_WORKERS}", flush=True)
+
+    try:
+        app = build_app()
+    except Exception as exc:  # noqa: BLE001 - auth.test 실패
+        print("[bridge] Slack Bot Token을 확인하지 못했어요. xoxb- 토큰을 다시 복사해 주세요.", flush=True)
+        print(f"  {exc}", flush=True)
+        return 1
+    handler = SocketModeHandler(app, SLACK_APP_TOKEN)
+    try:
+        handler.start()
+    except KeyboardInterrupt:
+        print("\n[bridge] 종료", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[bridge] Socket Mode 연결이 끊겼어요: {exc}", flush=True)
+        print("[bridge] SLACK_APP_TOKEN(xapp-)과 connections:write 권한을 확인해 주세요.", flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
