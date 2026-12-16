@@ -45,7 +45,7 @@ Slack 채널  ──(Socket Mode)──>  bridge.py  ──(reason network)─�
 - 다른 이름·번호로 부르고 싶으면 `.env`에 `REASON_ALIASES`를 넣으세요. (`지피티=iiwlsdnjsii/jaengpang-gpt`)
   예전 nickname(`챗지피티`, `클로드코드`)도 그대로 알아듣습니다.
 
-- 답장은 원래 메시지의 스레드에 `[대상]` 표시와 함께 달립니다.
+- 답장은 기본적으로 카톡처럼 채널 본문에 `[대상]` 표시와 함께 바로 달립니다. 스레드에 달리게 하려면 `.env`에 `SLACK_REPLY_IN_THREAD=true`를 넣으세요.
 - `alice/*`, `repo:api`, `*` 같은 Reason Network 묶음 주소도 그대로 쓸 수 있습니다.
 - 봇 메시지는 무시하므로 에이전트끼리 무한히 되받지 않습니다.
 - 답이 늦으면 `REASON_TIMEOUT`(기본 180초) 뒤에 한국어로 안내합니다.
@@ -96,7 +96,7 @@ python3 bridge.py
 | `SLACK_CHANNEL_ID` | 비움 | 넣으면 그 채널에서만 동작 (`C…` 채널 ID) |
 | `REASON_TIMEOUT` | `180` | 한 세션의 답을 기다리는 시간(초) |
 | `BRIDGE_MAX_WORKERS` | `4` | 동시에 돌리는 요청 수 |
-| `SLACK_REPLY_IN_THREAD` | `1` | `0`이면 스레드 대신 채널에 바로 올림 |
+| `SLACK_REPLY_IN_THREAD` | `false` | 기본은 카톡처럼 채널 본문에 바로 답장. `true`면 원래 메시지의 스레드에 답장 |
 | `REASON_BIN` | `reason` | CLI 경로가 PATH에 없을 때 직접 지정 |
 | `REASON_ALIASES` | 비움 | 부르는 이름을 직접 지정. 예: `1번=iiwlsdnjsii/jaengpang-gpt,3번=iiwlsdnjsii/jaengpang-claude` (쉼표로 여러 개, `=` 없으면 무시) |
 

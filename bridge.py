@@ -2,7 +2,8 @@
 """Reason Network <-> Slack 브리지 (Socket Mode).
 
 Slack 채널에 쓴 메시지를 `reason network` CLI로 세션에 넘기고,
-돌아온 답장을 Slack 스레드에 그대로 올린다.
+돌아온 답장을 Slack 채널 본문에 그대로 올린다(카톡처럼).
+`SLACK_REPLY_IN_THREAD=true`로 두면 원래 메시지의 스레드에 올린다.
 
     python3 bridge.py
 """
@@ -46,7 +47,7 @@ SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", "").strip()
 REASON_BIN = os.environ.get("REASON_BIN", "reason").strip() or "reason"
 REASON_TIMEOUT = _int_env("REASON_TIMEOUT", 180)  # 한 세션의 답을 기다리는 시간(초)
 MAX_WORKERS = _int_env("BRIDGE_MAX_WORKERS", 4)
-REPLY_IN_THREAD = os.environ.get("SLACK_REPLY_IN_THREAD", "1").lower() not in {"0", "false", "no"}
+REPLY_IN_THREAD = os.environ.get("SLACK_REPLY_IN_THREAD", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
